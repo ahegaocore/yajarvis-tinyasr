@@ -1,0 +1,66 @@
+name: Release Rust plugin
+on:
+  push:
+    tags: ['v*']
+    branches: [main]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve release tag
+        id: tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            echo "create=true" >> "$GITHUB_OUTPUT"
+          else
+            TAG="v$(jq -r .version plugin.json)"
+            echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+            if gh release view "${TAG}" >/dev/null 2>&1; then
+              echo "Release ${TAG} already exists, skipping."
+              echo "create=false" >> "$GITHUB_OUTPUT"
+            else
+              echo "create=true" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.tag.outputs.create == 'true'
+        with:
+          targets: aarch64-unknown-linux-musl
+      - uses: mlugg/setup-zig@v2
+        if: steps.tag.outputs.create == 'true'
+        with:
+          version: 0.15.2
+      - run: cargo install cargo-zigbuild --locked
+        if: steps.tag.outputs.create == 'true'
+      - name: Build arm64 package
+        if: steps.tag.outputs.create == 'true'
+        run: |
+          BIN="$(jq -r .main plugin.json)"
+          cargo zigbuild --release --bin "$BIN" --target aarch64-unknown-linux-musl
+          rm -rf dist/arm64 jarvis-plugin-arm64.zip
+          mkdir -p dist/arm64
+          cp "target/aarch64-unknown-linux-musl/release/$BIN" "dist/arm64/$BIN"
+          cp LICENSE dist/arm64/LICENSE
+          jq --arg a arm64 '.arch = $a' plugin.json > dist/arm64/plugin.json
+          jq -e '.kind == "rust" and .api == 2 and .arch == "arm64"' dist/arm64/plugin.json >/dev/null
+          (cd dist/arm64 && zip -r ../../jarvis-plugin-arm64.zip .)
+      - name: Set repository topics
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh api -X PUT "repos/${GITHUB_REPOSITORY}/topics" \
+            -f 'names[]=yajarvis-plugin' -f 'names[]=yajarvis-assistant'
+      - name: Publish GitHub Release
+        if: steps.tag.outputs.create == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${{ steps.tag.outputs.tag }}" jarvis-plugin-arm64.zip \
+            --title "${{ steps.tag.outputs.tag }}" --generate-notes

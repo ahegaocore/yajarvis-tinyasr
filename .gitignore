@@ -1,0 +1,6 @@
+target/
+dist/
+*.zip
+*.wav
+*.tzf
+*.onnx

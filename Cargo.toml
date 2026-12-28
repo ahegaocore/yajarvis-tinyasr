@@ -1,0 +1,30 @@
+[package]
+name = "tinyasr-plugin"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "YaJarvis STT plugin: local TinyASR speech recognition on the speaker, model downloaded to tmpfs"
+
+[[bin]]
+name = "tinyasr"
+path = "src/main.rs"
+
+[dependencies]
+jarvis-plugin-sdk = { git = "https://github.com/newfpv/YaJarvis", features = ["process"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+serde_json = "1"
+# TinyASR library by dkaraush, vendored in crates/tinyasr at revision
+# 39021c5372df3d311c9968583c60331e03ab097b (the revision the model
+# hashes in src/main.rs were verified against), GPL-3.0-or-later.
+tinyasr-lib = { path = "crates/tinyasr", package = "tinyasr" }
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+sha2 = "0.10"
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true
+codegen-units = 1
+panic = "abort"
