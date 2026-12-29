@@ -552,6 +552,7 @@ struct StreamSession {
     tx: Sender<StreamMsg>,
     cancelled: Arc<AtomicBool>,
     worker_done: Arc<AtomicBool>,
+    partial: Arc<Mutex<String>>,
 }
 
 fn spawn_stream_worker(
@@ -560,6 +561,7 @@ fn spawn_stream_worker(
     rx: Receiver<StreamMsg>,
     cancelled: Arc<AtomicBool>,
     worker_done: Arc<AtomicBool>,
+    partial: Arc<Mutex<String>>,
 ) {
     std::thread::spawn(move || {
         let _done = scopeguard_done(worker_done);
@@ -604,6 +606,9 @@ fn spawn_stream_worker(
                     let t = Instant::now();
                     stream.push(&pcm);
                     decode_ms += t.elapsed().as_millis();
+                    // keep the partial text fresh: if End ever times out,
+                    // the phrase is returned as-is instead of being lost
+                    *partial.lock().unwrap() = stream.partial_text();
                 }
                 StreamMsg::End(reply) => {
                     let secs = samples as f32 / 16000.0;
@@ -735,12 +740,14 @@ impl Plugin for TinyAsrPlugin {
                     let (tx, rx) = std::sync::mpsc::channel::<StreamMsg>();
                     let cancelled = Arc::new(AtomicBool::new(false));
                     let worker_done = Arc::new(AtomicBool::new(false));
+                    let partial = Arc::new(Mutex::new(String::new()));
                     spawn_stream_worker(
                         models,
                         settings,
                         rx,
                         cancelled.clone(),
                         worker_done.clone(),
+                        partial.clone(),
                     );
                     let session = offer.session;
                     *slot = Some(StreamSession {
@@ -749,6 +756,7 @@ impl Plugin for TinyAsrPlugin {
                         tx,
                         cancelled,
                         worker_done,
+                        partial,
                     });
                     eprintln!("[tinyasr] stt.stream.open session={session}");
                     Ok(json!(stt::OpenReply::Ready { session, version: stt::VERSION }))
@@ -782,7 +790,7 @@ impl Plugin for TinyAsrPlugin {
                     // Slot stays until the worker is done: if End times out,
                     // the next Open sees worker_done=false and falls back to
                     // WAV instead of spawning a second decoder in parallel.
-                    let (tx, cancelled) = {
+                    let (tx, cancelled, partial) = {
                         let slot = stream.lock().unwrap();
                         match slot.as_ref() {
                             Some(s)
@@ -792,7 +800,7 @@ impl Plugin for TinyAsrPlugin {
                                 if s.received != end.samples {
                                     return Err("invalid_end".into());
                                 }
-                                (s.tx.clone(), s.cancelled.clone())
+                                (s.tx.clone(), s.cancelled.clone(), s.partial.clone())
                             }
                             _ => return Err("unknown_session".into()),
                         }
@@ -812,13 +820,17 @@ impl Plugin for TinyAsrPlugin {
                         Ok(r) => r?,
                         Err(_) => {
                             cancelled.store(true, Ordering::Relaxed);
+                            let partial = partial.lock().unwrap().clone();
                             eprintln!(
-                                "[tinyasr] stt.stream.end TIMEOUT session={} samples={} after {} ms",
+                                "[tinyasr] stt.stream.end TIMEOUT session={} samples={} after {} ms partial={partial:?}",
                                 end.session,
                                 end.samples,
                                 started.elapsed().as_millis()
                             );
-                            return Err("stream_final_timeout".into());
+                            if partial.trim().is_empty() {
+                                return Err("stream_final_timeout".into());
+                            }
+                            partial // phrase survives the timeout
                         }
                     };
                     cancelled.store(true, Ordering::Relaxed);

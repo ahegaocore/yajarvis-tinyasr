@@ -288,6 +288,10 @@ impl<'m> StreamOnly<'m> {
         }
         out.trim().to_string()
     }
+    /// Text decoded so far (greedy streaming tokens), for timeout fallback.
+    pub fn partial_text(&self) -> String {
+        self.text_of(&self.toks)
+    }
     /// Finish: flush the stream; beam > 1 re-searches the kept encoder output.
     pub fn finish(mut self, beam: usize) -> String {
         let m = self.m;
