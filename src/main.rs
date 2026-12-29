@@ -145,7 +145,12 @@ impl Engine {
 
 fn tmp_dir() -> PathBuf {
     // /tmp на колонке — tmpfs (RAM). Модель на постоянный диск не пишем.
-    let dir = PathBuf::from("/tmp/tinyasr-plugin");
+    // На Android нет /tmp: там временный каталог системы.
+    let dir = if cfg!(target_os = "android") {
+        std::env::temp_dir().join("tinyasr-plugin")
+    } else {
+        PathBuf::from("/tmp/tinyasr-plugin")
+    };
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
