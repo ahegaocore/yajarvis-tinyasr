@@ -253,6 +253,62 @@ impl Models {
     }
 }
 
+/// Streaming pass only (YaJarvis patch): greedy tokens during speech, and at
+/// finish an optional beam search over the already-computed streaming encoder
+/// output instead of a full-context re-encode.
+pub struct StreamOnly<'m> {
+    m: &'m Models,
+    lang: usize,
+    stream: model::Stream<'m>,
+    toks: Vec<model::Token>,
+}
+
+impl<'m> StreamOnly<'m> {
+    pub fn new(m: &'m Models, lang: &str) -> Result<StreamOnly<'m>, String> {
+        let lang = m.one_lang(lang)?;
+        let mut stream = m.asr.stream(lang);
+        stream.keep_enc = true;
+        Ok(StreamOnly { m, lang, stream, toks: Vec::new() })
+    }
+    pub fn push(&mut self, x: &[f32]) {
+        let m = self.m;
+        m.with_threads(|| {
+            let t = self.stream.accept(x);
+            self.toks.extend(t);
+        })
+    }
+    fn text_of(&self, toks: &[model::Token]) -> String {
+        let ws = crate::text::words(&self.m.asr.pieces, toks, 0.0);
+        let mut out = String::new();
+        for w in ws {
+            if !out.is_empty() && !w.join {
+                out.push(' ');
+            }
+            out.push_str(&w.w);
+        }
+        out.trim().to_string()
+    }
+    /// Finish: flush the stream; beam > 1 re-searches the kept encoder output.
+    pub fn finish(mut self, beam: usize) -> String {
+        let m = self.m;
+        m.with_threads(|| {
+            let t = self.stream.finish();
+            self.toks.extend(t);
+            if beam > 1 {
+                let d = self.m.asr.enc_dim();
+                if d > 0 && self.stream.enc.len() >= d {
+                    let te = self.stream.enc.len() / d;
+                    let toks = self.m.asr.search(&self.stream.enc, te, self.lang, beam, true, None);
+                    if !toks.is_empty() {
+                        return self.text_of(&toks);
+                    }
+                }
+            }
+            self.text_of(&self.toks.clone())
+        })
+    }
+}
+
 /// Session settings.
 pub struct Options {
     /// A monotonic clock (s). Re-decodes are spaced by how long they took, to keep them under ~1/3 of real time on a
@@ -265,11 +321,17 @@ pub struct Options {
     /// Save CPU in live sessions (for low/mid-range devices): run the end-of-turn head once per pause on a shorter
     /// window, count its time against the re-decode budget, and space out periodic re-decodes.
     pub low_cpu: bool,
+    /// Run the greedy streaming pass too (live partials). Off: only full-context re-decodes (YaJarvis patch).
+    pub stream_pass: bool,
+    /// Min new audio (s) between periodic re-decodes (0 = default 0.32/0.64 s). YaJarvis patch.
+    pub redecode_min_secs: f32,
+    /// Freeze the open region once re-decoded audio passes this (s, 0 = 20 s default). YaJarvis patch.
+    pub open_cap_secs: f32,
 }
 
 impl Default for Options {
     fn default() -> Options {
-        Options { clock: None, decode_rtf: 0.1, beam: DEFAULT_BEAM, low_cpu: false }
+        Options { clock: None, decode_rtf: 0.1, beam: DEFAULT_BEAM, low_cpu: false, stream_pass: true, redecode_min_secs: 0.0, open_cap_secs: 0.0 }
     }
 }
 

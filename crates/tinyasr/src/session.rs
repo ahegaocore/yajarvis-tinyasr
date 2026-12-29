@@ -82,6 +82,9 @@ pub struct Session<'m> {
     unfinished: bool, // in a pause the end-of-turn head says the speaker goes on after
     skip_stream: bool, // second-pass only (enabled dynamically when falling behind)
     stream_secs: f64,  // cumulative wall time spent in stream.accept()
+    pub redecode_secs: f64,
+    pub redecode_n: usize,
+    pub eou_n: usize,
     stream_aud: i64,   // cumulative samples passed to stream.accept()
     open_ends: Vec<(f64, String)>, // sentence ends the last re-decode wrote (end s, word)
     prev_ends: Vec<(f64, String)>, // and the one before it
@@ -96,6 +99,7 @@ impl<'m> Session<'m> {
     /// error: to choose among several, run [`crate::lid::Model::detect`] first and pass its answer.
     pub fn new(m: &'m Models, lang: &str, opt: Options) -> Result<Session<'m>, String> {
         let lang = m.one_lang(lang)?;
+        let skip_stream = !opt.stream_pass;
         Ok(Session {
             m,
             #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
@@ -132,8 +136,11 @@ impl<'m> Session<'m> {
             finished: false,
             ev: Vec::new(),
             unfinished: false,
-            skip_stream: false,
+            skip_stream,
             stream_secs: 0.0,
+            redecode_secs: 0.0,
+            redecode_n: 0,
+            eou_n: 0,
             stream_aud: 0,
             open_ends: Vec::new(),
             prev_ends: Vec::new(),
@@ -160,6 +167,11 @@ impl<'m> Session<'m> {
             return;
         }
         self.ctx_graph = self.m.asr.build_context_phrases(self.lang, phrases, score);
+    }
+
+    /// (stream_secs, redecode_secs, redecode_n, eou_n, skip_stream) for diagnostics.
+    pub fn stats(&self) -> (f64, f64, usize, usize, bool) {
+        (self.stream_secs, self.redecode_secs, self.redecode_n, self.eou_n, self.skip_stream)
     }
 
     /// The session's language: the model's own code for the one given.
@@ -209,7 +221,7 @@ impl<'m> Session<'m> {
         // YaJarvis patch: if a re-decode already heard (almost) all the audio,
         // do not decode the whole open sentence again at finish — that made
         // the final latency equal to batch. Merge the streaming tail instead.
-        if self.open.is_empty() || self.pos - self.full_at >= SR {
+        if self.open.is_empty() || self.pos - self.full_at >= SR || (self.skip_stream && self.full_at < self.pos - self.quiet * FR) {
             self.redecode(true);
         } else {
             let o0 = self.open0 as f64 / SR as f64;
@@ -390,6 +402,8 @@ impl<'m> Session<'m> {
                 self.stoks.clear();
             }
         }
+        self.redecode_secs += secs;
+        self.redecode_n += 1;
         let mult = if self.skip_stream { 1.5 } else if self.opt.low_cpu { 3.0 } else { 2.0 };
         self.gap = mult * secs * SR as f64;
         // output frames are 40 ms = one input frame: back to the original timeline
@@ -464,19 +478,34 @@ impl<'m> Session<'m> {
         // and the one before wrote it there too (one over a short stretch can end a sentence at a pause that more
         // audio shows to go on; the open text is on screen either way)
         if let Some(j) = (0..ws.len().saturating_sub(1)).rev().find(|&j| is_end(&ws[j].w, &self.m.asr.langs[self.lang])) {
-            let heard = (self.full_at as f64 / SR as f64 - ws[j].te) >= SURE;
-            if !heard || !self.prev_ends.iter().any(|(te, w)| (te - ws[j].te).abs() < 0.12 && *w == norm(&ws[j].w)) {
+            // YaJarvis low_cpu: freeze sooner (0.5 s heard, no prev confirmation) to keep the open region small
+            let sure = if self.opt.low_cpu { 0.5 } else { SURE };
+            let heard = (self.full_at as f64 / SR as f64 - ws[j].te) >= sure;
+            let confirmed = self.opt.low_cpu
+                || self.prev_ends.iter().any(|(te, w)| (te - ws[j].te).abs() < 0.12 && *w == norm(&ws[j].w));
+            if heard && confirmed {
+                let cut = at(j);
+                self.freeze(j + 1, cut, if self.opt.low_cpu { SR / 2 } else { SR });
                 return;
             }
-            let cut = at(j);
-            self.freeze(j + 1, cut, SR);
-            return;
         }
-        // no dot: when the re-decoded audio passes CAP, cut at the longest pause between words
-        if self.dec_len > CAP && ws.len() > 1 {
-            if let Some(j) = longest_pause(ws) {
+        // no dot: when the re-decoded audio passes the cap, cut at the longest pause between words
+        // (YaJarvis: small cap in low_cpu keeps every re-decode and the final one short)
+        let cap = if self.opt.open_cap_secs > 0.0 {
+            (self.opt.open_cap_secs as f64 * SR as f64) as i64
+        } else {
+            CAP
+        };
+        if self.dec_len > cap && ws.len() > 1 {
+            // only freeze words that ended at least 0.8 s before the audio the re-decode heard
+            let lim = self.full_at as f64 / SR as f64 - 0.8;
+            let cand: Vec<usize> = (0..ws.len() - 1).filter(|&j| ws[j].te <= lim).collect();
+            let pick = cand.iter().copied().max_by(|&a, &b| {
+                (ws[a + 1].t - ws[a].te).partial_cmp(&(ws[b + 1].t - ws[b].te)).unwrap_or(core::cmp::Ordering::Equal)
+            });
+            if let Some(j) = pick.or_else(|| longest_pause(ws)) {
                 let cut = at(j);
-                self.freeze(j + 1, cut, CTX);
+                self.freeze(j + 1, cut, if self.opt.low_cpu { SR / 2 } else { CTX });
             }
         }
     }
@@ -528,6 +557,7 @@ impl<'m> Session<'m> {
         let from = self.aud0.max(self.turn0).max(self.pos - eou_win);
         let mut turn = self.audio(from, self.pos).to_vec();
         turn.resize(turn.len() + (PAD - self.quiet.min(PAD)) as usize * FR as usize, 0.0);
+        self.eou_n += 1;
         let Some(p) = self.m.eou(&turn, self.lang) else { return };
         self.ev.push(Event::Eou { at: self.pos as f32 / SR as f32, p });
         if let Some(last) = self.open.last_mut() {
@@ -580,6 +610,7 @@ impl<'m> Session<'m> {
             let eou_win = if self.opt.low_cpu { 10 * SR } else { 30 * SR };
             if head && !self.opt.low_cpu && q == 6 {
                 let from = self.aud0.max(self.turn0).max(self.pos - eou_win);
+                self.eou_n += 1;
                 if let Some(p) = self.m.eou(self.audio(from, self.pos), self.lang) {
                     self.ev.push(Event::Eou { at: self.pos as f32 / SR as f32, p });
                     if p > 0.5 {
@@ -595,6 +626,7 @@ impl<'m> Session<'m> {
                 if !end {
                     let from = self.aud0.max(self.turn0).max(self.pos - eou_win);
                     let t0 = if self.opt.low_cpu { self.now() } else { None };
+                    self.eou_n += 1;
                     let x = self.audio(from, self.pos);
                     if let Some(p) = self.m.eou(x, self.lang) {
                         if self.opt.low_cpu {
@@ -627,7 +659,7 @@ impl<'m> Session<'m> {
             self.full_dirty = true; // the stream heard something even if the VAD did not say so
         }
         // at most ~1/3 of real time on re-decodes (1/4 in low_cpu): the next one waits for 2x (3x) the audio the last one took
-        let refresh = if self.opt.low_cpu { REFRESH * 2 } else { REFRESH };
+        let refresh = (if self.opt.low_cpu { REFRESH * 2 } else { REFRESH }).max((self.opt.redecode_min_secs as f64 * SR as f64) as i64);
         // not on the first moments of a sound: the model guesses whole words from 40 ms of it
         let onset = voiced && self.vf.iter().rev().take(ONSET).any(|v| !v);
         if self.full_dirty

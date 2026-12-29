@@ -554,15 +554,6 @@ struct StreamSession {
     worker_done: Arc<AtomicBool>,
 }
 
-fn append_words(text: &mut String, words: Vec<tinyasr_lib::Word>) {
-    for w in words {
-        if !text.is_empty() && !w.join {
-            text.push(' ');
-        }
-        text.push_str(&w.text);
-    }
-}
-
 fn spawn_stream_worker(
     models: Arc<tinyasr_lib::Models>,
     settings: Settings,
@@ -572,12 +563,14 @@ fn spawn_stream_worker(
 ) {
     std::thread::spawn(move || {
         let _done = scopeguard_done(worker_done);
-        // Live Session, not Transcription: Transcription::next() returns
-        // None until a sentence boundary/EOF, so 0.2.0 decoded everything
-        // at End (final_ms = batch). Session decodes during speech
-        // (streaming pass + re-decodes at pauses).
-        let opt = tinyasr_lib::Options { beam: settings.beam, low_cpu: true, ..Default::default() };
-        let mut sess = match tinyasr_lib::Session::new(&models, &settings.lang, opt) {
+        // 0.2.2: streaming pass only during speech. Live Session re-decoded
+        // the open sentence repeatedly (14 re-decodes on a 9 s phrase in
+        // bench, ~80% of the work); on Mini 2 it fell behind realtime and
+        // final_ms was 1.9-2.7 s. The streaming pass alone is RTF ~0.56 on
+        // Mini 2 and keeps up. Short phrases (<=2.5 s, typical commands)
+        // still get a full batch decode at End for accuracy
+        // (RTF ~0.43: <=~1.1 s); longer ones use the streaming text.
+        let mut stream = match tinyasr_lib::StreamOnly::new(&models, &settings.lang) {
             Ok(s) => s,
             Err(e) => {
                 for msg in rx {
@@ -589,8 +582,8 @@ fn spawn_stream_worker(
                 return;
             }
         };
-        let mut text = String::new();
-        let mut partial = String::new();
+        const SHORT_BATCH_SAMPLES: usize = 40_000; // 2.5 s
+        let mut audio: Vec<f32> = Vec::new();
         let mut samples: usize = 0;
         let mut sumsq: f64 = 0.0;
         let started = Instant::now();
@@ -603,18 +596,13 @@ fn spawn_stream_worker(
                     }
                     samples += pcm.len();
                     sumsq += pcm.iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>();
-                    let t = Instant::now();
-                    for e in sess.push(&pcm) {
-                        match e {
-                            tinyasr_lib::Event::Commit(words) => append_words(&mut text, words),
-                            tinyasr_lib::Event::Partial { open, tail } => {
-                                partial.clear();
-                                append_words(&mut partial, open);
-                                append_words(&mut partial, tail);
-                            }
-                            _ => {}
-                        }
+                    if samples <= SHORT_BATCH_SAMPLES {
+                        audio.extend_from_slice(&pcm);
+                    } else if !audio.is_empty() {
+                        audio = Vec::new(); // long phrase: streaming text only
                     }
+                    let t = Instant::now();
+                    stream.push(&pcm);
                     decode_ms += t.elapsed().as_millis();
                 }
                 StreamMsg::End(reply) => {
@@ -625,17 +613,17 @@ fn spawn_stream_worker(
                         return;
                     }
                     let t = Instant::now();
-                    for e in sess.finish() {
-                        if let tinyasr_lib::Event::Commit(words) = e {
-                            append_words(&mut text, words);
+                    let (text, mode) = if samples <= SHORT_BATCH_SAMPLES {
+                        match recognize(&models, &audio, &settings.lang, settings.beam) {
+                            Ok(text) => (text, "batch-short"),
+                            Err(_) => (stream.finish(1), "stream"),
                         }
-                    }
+                    } else {
+                        (stream.finish(1), "stream")
+                    };
                     let finish_ms = t.elapsed().as_millis();
-                    if text.trim().is_empty() && !partial.trim().is_empty() {
-                        text = partial.clone();
-                    }
                     eprintln!(
-                        "[tinyasr] stream worker samples={samples} during_decode_ms={decode_ms} finish_ms={finish_ms} wall_ms={}",
+                        "[tinyasr] stream worker samples={samples} during_decode_ms={decode_ms} finish_ms={finish_ms} wall_ms={} mode={mode}",
                         started.elapsed().as_millis()
                     );
                     let _ = reply.send(Ok(text.trim().to_string()));
@@ -869,20 +857,20 @@ impl Plugin for TinyAsrPlugin {
                 Box::pin(async move {
                     let ready = engine.ready();
                     Ok(json!({
-                        "title": "TinyASR",
+                        "title": "TinyASR STT",
                         "badge": if ready { "готова" } else { "нет модели" },
                         "accent": if ready { "ok" } else { "warn" },
                         "blocks": [
                             { "type": "stat",
-                              "value": if ready { "в памяти" } else { "не загружена" },
-                              "label": "локальная модель STT",
+                              "value": if ready { "готова" } else { "нет модели" },
+                              "label": "локальная модель",
                               "tone": if ready { "ok" } else { "warn" } },
                             { "type": "list", "items": [
-                                { "label": "Статус", "value": engine.note() },
+                                { "label": "Статус", "value": if ready { "загружена" } else { "не загружена" } },
                                 { "label": "Язык", "value": settings.lang },
                                 { "label": "Beam / потоки",
                                   "value": format!("{} / {}", settings.beam, settings.threads) },
-                                { "label": "Режим", "value": "потоковый (0.11.9+) + WAV" }
+                                { "label": "Режим", "value": "потоковый + WAV" }
                             ]},
                             { "type": "actions", "items": [
                                 { "label": "Проверить модель", "action": "check", "primary": true }

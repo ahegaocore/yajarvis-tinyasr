@@ -2493,6 +2493,10 @@ impl Model {
         self.head.is_some()
     }
 
+    pub(crate) fn enc_dim(&self) -> usize {
+        self.zap.as_ref().map_or_else(|| self.stacks.iter().map(|s| s.dim).max().unwrap_or(0), |z| z.enc_dim)
+    }
+
     pub fn stream(&self, lang: usize) -> Stream<'_> {
         Stream::new(self, lang)
     }

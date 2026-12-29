@@ -46,6 +46,7 @@ pub struct Transcription<'m> {
     pending: alloc::collections::VecDeque<Vec<Word>>, // multi-piece lookahead (~4 pieces) when tinypar is bound
     ctx_graph: Option<crate::context::ContextGraph>, // context biasing
     eof: bool,
+    cap_frames: usize, // piece cap (YaJarvis patch: small cap = decode pieces during speech)
 }
 
 impl<'m> Transcription<'m> {
@@ -61,7 +62,7 @@ impl<'m> Transcription<'m> {
             vad: VadState::new(), vad_in: false, vad_done: 0,
             lang, beam: beam.max(1), open0: 0, ctx: 0, eou_tried_to: 0, ended: true, last_end: 0.0,
             para: crate::tinypar::ParaState::new(), pending: alloc::collections::VecDeque::new(),
-            ctx_graph: None, eof: false,
+            ctx_graph: None, eof: false, cap_frames: (CAP / FR) as usize,
         })
     }
 
@@ -184,6 +185,11 @@ impl<'m> Transcription<'m> {
         None
     }
 
+    /// Cap piece length (s) below the 20 s default: pieces then decode during speech (streaming use).
+    pub fn set_cap_secs(&mut self, secs: f32) {
+        self.cap_frames = ((secs * SR as f32) as usize / FR as usize).max(25);
+    }
+
     /// The transcription's language: the model's own code for the one given.
     pub fn lang(&self) -> &str {
         self.m.code(self.lang)
@@ -280,7 +286,7 @@ impl Transcription<'_> {
                 return None;
             };
             // the piece: up to 3 s of silence, at most CAP of audio from its first speech
-            let cap_end = first + (CAP / FR) as usize;
+            let cap_end = first + self.cap_frames;
             // its flags, the 0.24 s looked into after it, and some for the words' times (see `out`)
             self.heard_to(cap_end + 6 + tail_pad);
             let (mut b, mut quiet, mut eou) = (first, 0, false);
