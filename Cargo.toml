@@ -1,6 +1,6 @@
 [package]
 name = "tinyasr-plugin"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 description = "YaJarvis STT plugin: local TinyASR speech recognition on the speaker, model downloaded to tmpfs"
@@ -13,6 +13,7 @@ path = "src/main.rs"
 jarvis-plugin-sdk = { git = "https://github.com/newfpv/YaJarvis", features = ["process"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 serde_json = "1"
+serde = "1"
 # TinyASR library by dkaraush, vendored in crates/tinyasr at revision
 # 39021c5372df3d311c9968583c60331e03ab097b (the revision the model
 # hashes in src/main.rs were verified against), GPL-3.0-or-later.

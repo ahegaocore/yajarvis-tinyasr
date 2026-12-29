@@ -4,3 +4,4 @@ dist/
 *.wav
 *.tzf
 *.onnx
+!assets/test-phrase-ru.wav

@@ -10,13 +10,17 @@
 //! ошибки — не чаще раза в 10 минут, одна строка в лог, без спама:
 //! пока модели нет, stt.transcribe отдаёт пустой текст.
 //!
-//! Ядро шлёт готовый WAV 16 кГц одним RPC stt.transcribe (таймаут 45 с),
-//! ответ {text}. Распознавание — Transcription (full-context pass).
+//! YaJarvis 0.11.9+: потоковый STT (stt_stream) — ядро шлёт PCM16 16 кГц
+//! кадрами во время речи, воркер декодирует предложения по мере готовности,
+//! финал отдаётся на stt.stream.end. Для старых хостов и вызовов вне
+//! Classic сохранён stt.transcribe (WAV целиком, таймаут 45 с).
 
-use jarvis_plugin_sdk::{Map, Plugin, Response, Value, json, process};
+use jarvis_plugin_sdk::{Map, Plugin, Response, Value, json, process, streaming_stt as stt};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -28,6 +32,13 @@ const MODEL_SHA256: &str = "78ab8bfdf294829dcc804ec9403283bb9ce4e69483ea59812c49
 const VAD_SIZE: u64 = 2_204_103;
 const VAD_SHA256: &str = "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31";
 const RETRY_AFTER: Duration = Duration::from_secs(600);
+// Потолки распакованных файлов: защита tmpfs/RAM, если автор выложит
+// что-то заметно больше нынешней модели.
+const MODEL_MAX_SIZE: u64 = 64 * 1024 * 1024;
+const VAD_MAX_SIZE: u64 = 8 * 1024 * 1024;
+// Тестовая фраза для проверки неизвестной (обновлённой автором) модели:
+// вариант 4 — принять только если формат .tzf верный и фраза распозналась.
+const TEST_PHRASE_WAV: &[u8] = include_bytes!("../assets/test-phrase-ru.wav");
 
 #[derive(Clone)]
 struct Settings {
@@ -66,15 +77,25 @@ struct Engine {
     models: Mutex<Option<Arc<tinyasr_lib::Models>>>,
     last_fail: Mutex<Option<Instant>>,
     load_lock: Mutex<()>,
+    /// Статус для виджета/панели: что с моделью прямо сейчас.
+    note: Mutex<String>,
 }
 
 impl Engine {
     fn new() -> Self {
-        Engine { models: Mutex::new(None), last_fail: Mutex::new(None), load_lock: Mutex::new(()) }
+        Engine { models: Mutex::new(None), last_fail: Mutex::new(None), load_lock: Mutex::new(()), note: Mutex::new("модель ещё не загружена".into()) }
     }
 
     fn ready(&self) -> bool {
         self.models.lock().unwrap().is_some()
+    }
+
+    fn note(&self) -> String {
+        self.note.lock().unwrap().clone()
+    }
+
+    fn set_note(&self, note: String) {
+        *self.note.lock().unwrap() = note;
     }
 
     /// Загрузить модель, если ещё нет. Блокирующий вызов (сеть+диск tmpfs).
@@ -91,14 +112,17 @@ impl Engine {
                 return Err("модель ещё не загружена, повтор скачивания позже".into());
             }
         }
+        self.set_note("скачиваю модель в память…".into());
         match download_and_load(threads) {
-            Ok(models) => {
+            Ok((models, note)) => {
+                self.set_note(note);
                 let arc = Arc::new(models);
                 *self.models.lock().unwrap() = Some(arc.clone());
                 *self.last_fail.lock().unwrap() = None;
                 Ok(arc)
             }
             Err(e) => {
+                self.set_note(format!("модель недоступна: {e}"));
                 *self.last_fail.lock().unwrap() = Some(Instant::now());
                 eprintln!("[tinyasr] model unavailable: {e}");
                 Err(e)
@@ -144,7 +168,16 @@ fn system_root_certs() -> Option<ureq::tls::RootCerts> {
     None
 }
 
-fn fetch_gz(url: &str, dst: &Path, size: u64, sha256: &str) -> Result<(), String> {
+struct Fetched {
+    size: u64,
+    sha256: String,
+    magic: [u8; 4],
+}
+
+/// Скачать gzip потоково, распаковать в tmpfs, посчитать размер и sha256
+/// распакованного файла. Gzip-файл на диске/tmpfs не сохраняется.
+/// Больше `max_size` не принимаем — защита памяти колонки.
+fn fetch_gz(url: &str, dst: &Path, max_size: u64) -> Result<Fetched, String> {
     let part = dst.with_extension("part");
     let call = |roots: Option<ureq::tls::RootCerts>| {
         let mut config = ureq::Agent::config_builder()
@@ -168,42 +201,75 @@ fn fetch_gz(url: &str, dst: &Path, size: u64, sha256: &str) -> Result<(), String
     let mut file = std::fs::File::create(&part).map_err(|e| format!("tmpfs: {e}"))?;
     let mut hasher = Sha256::new();
     let mut total: u64 = 0;
+    let mut magic = [0u8; 4];
     let mut buf = [0u8; 64 * 1024];
     loop {
         let n = gz.read(&mut buf).map_err(|e| format!("распаковка {url}: {e}"))?;
         if n == 0 {
             break;
         }
+        if total == 0 && n >= 4 {
+            magic.copy_from_slice(&buf[..4]);
+        }
         total += n as u64;
-        if total > size {
+        if total > max_size {
             let _ = std::fs::remove_file(&part);
-            return Err(format!("{url}: файл больше ожидаемого ({total} > {size})"));
+            return Err(format!("{url}: файл больше потолка ({total} > {max_size})"));
         }
         hasher.update(&buf[..n]);
         file.write_all(&buf[..n]).map_err(|e| format!("tmpfs: {e}"))?;
     }
     drop(file);
     let digest = format!("{:x}", hasher.finalize());
-    if total != size || digest != sha256 {
-        let _ = std::fs::remove_file(&part);
-        return Err(format!("{url}: размер/хэш не сошлись ({total} байт, sha256 {digest})"));
-    }
-    std::fs::rename(&part, dst).map_err(|e| format!("tmpfs: {e}"))
+    std::fs::rename(&part, dst).map_err(|e| format!("tmpfs: {e}"))?;
+    Ok(Fetched { size: total, sha256: digest, magic })
 }
 
-fn download_and_load(threads: usize) -> Result<tinyasr_lib::Models, String> {
+fn is_tzf_magic(magic: &[u8; 4]) -> bool {
+    matches!(magic, b"TZF1" | b"TZF2" | b"TZF3" | b"TZF4" | b"TZF5" | b"TZF6" | b"TZF7")
+}
+
+/// Проверка неизвестной модели тестовой фразой: распознавание должно дать
+/// осмысленный русский текст, а не пустоту/мусор.
+fn test_phrase_ok(models: &tinyasr_lib::Models) -> Result<String, String> {
+    let pcm = wav_to_f32_16k(TEST_PHRASE_WAV).ok_or("тестовая фраза не читается")?;
+    let text = recognize(models, &pcm, "ru", 2)?;
+    let words = text.split_whitespace().count();
+    let cyrillic = text.chars().filter(|c| ('\u{0400}'..='\u{04FF}').contains(c)).count();
+    if words >= 3 && cyrillic >= 10 {
+        Ok(text)
+    } else {
+        Err(format!("тестовая фраза не распозналась осмысленно: {text:?}"))
+    }
+}
+
+fn download_and_load(threads: usize) -> Result<(tinyasr_lib::Models, String), String> {
     let dir = tmp_dir();
     let model_path = dir.join("en-ru-uk.tzf");
     let vad_path = dir.join("silero_vad.onnx");
     let started = Instant::now();
-    fetch_gz(MODEL_URL, &model_path, MODEL_SIZE, MODEL_SHA256)?;
-    if let Err(e) = fetch_gz(VAD_URL, &vad_path, VAD_SIZE, VAD_SHA256) {
+    let model = fetch_gz(MODEL_URL, &model_path, MODEL_MAX_SIZE)?;
+    let vad = match fetch_gz(VAD_URL, &vad_path, VAD_MAX_SIZE) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = std::fs::remove_file(&model_path);
+            return Err(e);
+        }
+    };
+    let model_known = model.size == MODEL_SIZE && model.sha256 == MODEL_SHA256;
+    let vad_known = vad.size == VAD_SIZE && vad.sha256 == VAD_SHA256;
+    if !model_known && !is_tzf_magic(&model.magic) {
         let _ = std::fs::remove_file(&model_path);
-        return Err(e);
+        let _ = std::fs::remove_file(&vad_path);
+        return Err(format!(
+            "модель автора изменилась и это не .tzf ({} байт, sha256 {}, magic {:?})",
+            model.size, model.sha256, String::from_utf8_lossy(&model.magic)
+        ));
     }
     eprintln!(
-        "[tinyasr] model downloaded to tmpfs in {:.1} s, loading",
-        started.elapsed().as_secs_f32()
+        "[tinyasr] model downloaded to tmpfs in {:.1} s (known_hash={}), loading",
+        started.elapsed().as_secs_f32(),
+        model_known && vad_known
     );
     let loaded = tinyasr_lib::Models::load_file(&model_path, &vad_path)
         .map_err(|e| format!("загрузка модели: {e}"));
@@ -213,12 +279,28 @@ fn download_and_load(threads: usize) -> Result<tinyasr_lib::Models, String> {
     let _ = std::fs::remove_file(&vad_path);
     let mut models = loaded?;
     models.set_threads(threads.clamp(1, 4));
+    let note = if model_known && vad_known {
+        "модель загружена в память, хэш известный".to_string()
+    } else {
+        // Вариант 4: автор обновил модель — принимаем после проверки
+        // формата .tzf (выше), успешной загрузки и тестовой фразы.
+        match test_phrase_ok(&models) {
+            Ok(text) => {
+                eprintln!(
+                    "[tinyasr] WARNING: model hash is unknown ({} bytes, sha256 {}), accepted after .tzf format check and test phrase: {text:?}",
+                    model.size, model.sha256
+                );
+                "модель загружена: автор обновил её, проверка тестовой фразой пройдена".to_string()
+            }
+            Err(e) => return Err(format!("неизвестная модель отклонена: {e}")),
+        }
+    };
     eprintln!(
         "[tinyasr] model loaded, langs={:?}, threads={}, tmpfs files removed",
         models.langs(),
         threads.clamp(1, 4)
     );
-    Ok(models)
+    Ok((models, note))
 }
 
 /// Base64 -> байты (без внешней зависимости).
@@ -335,9 +417,118 @@ fn recognize(models: &tinyasr_lib::Models, pcm: &[f32], lang: &str, beam: usize)
     Ok(text.trim().to_string())
 }
 
+
+/// Потоковая сессия Classic STT (YaJarvis 0.11.9+, stt_stream).
+/// Одна сессия за раз: PCM кадрами уходит в воркер-поток, который пушит
+/// аудио в Transcription и декодирует предложения по мере готовности
+/// (EOU/пауза), не дожидаясь конца фразы. Feed только ставит кадр в
+/// ограниченную очередь и сразу подтверждает приём.
+enum StreamMsg {
+    Chunk(Vec<f32>),
+    End(std::sync::mpsc::Sender<Result<String, String>>),
+    Cancel,
+}
+
+struct StreamSession {
+    offer: stt::Open,
+    received: u32,
+    tx: SyncSender<StreamMsg>,
+    cancelled: Arc<AtomicBool>,
+    worker_done: Arc<AtomicBool>,
+}
+
+fn append_words(text: &mut String, words: Vec<tinyasr_lib::Word>) {
+    for w in words {
+        if !text.is_empty() && !w.join {
+            text.push(' ');
+        }
+        text.push_str(&w.text);
+    }
+}
+
+fn spawn_stream_worker(
+    models: Arc<tinyasr_lib::Models>,
+    settings: Settings,
+    rx: Receiver<StreamMsg>,
+    cancelled: Arc<AtomicBool>,
+    worker_done: Arc<AtomicBool>,
+) {
+    std::thread::spawn(move || {
+        let _done = scopeguard_done(worker_done);
+        let mut tr = match tinyasr_lib::Transcription::new(&models, &settings.lang, settings.beam) {
+            Ok(tr) => tr,
+            Err(e) => {
+                // Отвечаем ошибкой на End, если он придёт.
+                for msg in rx {
+                    if let StreamMsg::End(reply) = msg {
+                        let _ = reply.send(Err(e.clone()));
+                        break;
+                    }
+                }
+                return;
+            }
+        };
+        let mut text = String::new();
+        let mut samples: usize = 0;
+        let mut sumsq: f64 = 0.0;
+        while let Ok(msg) = rx.recv() {
+            match msg {
+                StreamMsg::Chunk(pcm) => {
+                    if cancelled.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    samples += pcm.len();
+                    sumsq += pcm.iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>();
+                    tr.push(&pcm);
+                    // Декодируем готовые предложения уже во время речи.
+                    while let Some(words) = tr.next() {
+                        append_words(&mut text, words);
+                        if cancelled.load(Ordering::Relaxed) {
+                            return;
+                        }
+                    }
+                }
+                StreamMsg::End(reply) => {
+                    let secs = samples as f32 / 16000.0;
+                    let rms = (sumsq / samples.max(1) as f64).sqrt();
+                    if secs < 0.25 || rms < 0.0005 {
+                        let _ = reply.send(Ok(String::new()));
+                        return;
+                    }
+                    tr.finish();
+                    while let Some(words) = tr.next() {
+                        append_words(&mut text, words);
+                    }
+                    let _ = reply.send(Ok(text.trim().to_string()));
+                    return;
+                }
+                StreamMsg::Cancel => return,
+            }
+        }
+    });
+}
+
+struct DoneGuard(Arc<AtomicBool>);
+impl Drop for DoneGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+fn scopeguard_done(flag: Arc<AtomicBool>) -> DoneGuard {
+    DoneGuard(flag)
+}
+
+fn read_named<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, String> {
+    if !params.is_object() {
+        return Err("invalid_request".into());
+    }
+    serde_json::from_value(params).map_err(|_| "invalid_request".to_string())
+}
+
 struct TinyAsrPlugin {
     settings: Arc<Mutex<Settings>>,
     engine: Arc<Engine>,
+    stream: Arc<Mutex<Option<StreamSession>>>,
 }
 
 impl Plugin for TinyAsrPlugin {
@@ -391,6 +582,187 @@ impl Plugin for TinyAsrPlugin {
                     }
                 })
             }
+            m if m == stt::OPEN => {
+                let engine = self.engine.clone();
+                let settings = self.settings.lock().unwrap().clone();
+                let stream = self.stream.clone();
+                Box::pin(async move {
+                    let offer: stt::Open = read_named(params)?;
+                    if !offer.supported() {
+                        return Ok(json!(stt::OpenReply::Unsupported));
+                    }
+                    // Модели нет — честно Unsupported: ядро уйдёт в WAV-путь
+                    // (stt.transcribe), а не упадёт посреди фразы.
+                    let models = match engine.models.lock().unwrap().clone() {
+                        Some(m) => m,
+                        None => return Ok(json!(stt::OpenReply::Unsupported)),
+                    };
+                    let mut slot = stream.lock().unwrap();
+                    if let Some(prev) = slot.as_ref() {
+                        if !prev.worker_done.load(Ordering::Relaxed) {
+                            // Предыдущий воркер ещё декодирует (cancel/end
+                            // в полёте): WAV для этой фразы, без очереди.
+                            return Ok(json!(stt::OpenReply::Unsupported));
+                        }
+                    }
+                    let (tx, rx) = std::sync::mpsc::sync_channel::<StreamMsg>(64);
+                    let cancelled = Arc::new(AtomicBool::new(false));
+                    let worker_done = Arc::new(AtomicBool::new(false));
+                    spawn_stream_worker(
+                        models,
+                        settings,
+                        rx,
+                        cancelled.clone(),
+                        worker_done.clone(),
+                    );
+                    let session = offer.session;
+                    *slot = Some(StreamSession {
+                        offer,
+                        received: 0,
+                        tx,
+                        cancelled,
+                        worker_done,
+                    });
+                    eprintln!("[tinyasr] stt.stream.open session={session}");
+                    Ok(json!(stt::OpenReply::Ready { session, version: stt::VERSION }))
+                })
+            }
+            m if m == stt::FEED => {
+                let stream = self.stream.clone();
+                Box::pin(async move {
+                    let frame: stt::Audio = read_named(params)?;
+                    let mut slot = stream.lock().unwrap();
+                    let sess = slot.as_mut().ok_or("unknown_session")?;
+                    if sess.offer.session != frame.session
+                        || sess.cancelled.load(Ordering::Relaxed)
+                    {
+                        return Err("unexpected_offset_or_session".into());
+                    }
+                    let samples = frame.decode(&sess.offer, sess.received)?;
+                    let pcm: Vec<f32> =
+                        samples.iter().map(|x| *x as f32 / 32768.0).collect();
+                    match sess.tx.try_send(StreamMsg::Chunk(pcm)) {
+                        Ok(()) => {}
+                        Err(TrySendError::Full(_)) => return Err("busy".into()),
+                        Err(TrySendError::Disconnected(_)) => {
+                            return Err("unknown_session".into())
+                        }
+                    }
+                    sess.received += samples.len() as u32;
+                    Ok(json!(stt::Ack { session: frame.session, received: sess.received }))
+                })
+            }
+            m if m == stt::END => {
+                let stream = self.stream.clone();
+                Box::pin(async move {
+                    let end: stt::End = read_named(params)?;
+                    let sess = {
+                        let mut slot = stream.lock().unwrap();
+                        match slot.as_ref() {
+                            Some(s)
+                                if s.offer.session == end.session
+                                    && !s.cancelled.load(Ordering::Relaxed) =>
+                            {
+                                if s.received != end.samples {
+                                    return Err("invalid_end".into());
+                                }
+                                slot.take().unwrap()
+                            }
+                            _ => return Err("unknown_session".into()),
+                        }
+                    };
+                    let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+                    let started = Instant::now();
+                    sess.tx
+                        .send(StreamMsg::End(reply_tx))
+                        .map_err(|_| "unknown_session".to_string())?;
+                    // RPC-лимит End — 4 с, бюджет ядра от VAD — 5 с.
+                    let text = tokio::task::spawn_blocking(move || {
+                        reply_rx.recv_timeout(Duration::from_millis(3800))
+                    })
+                    .await
+                    .map_err(|e| format!("stream task failed: {e}"))?
+                    .map_err(|_| "stream_final_timeout".to_string())??;
+                    eprintln!(
+                        "[tinyasr] stt.stream.end session={} samples={} final_ms={} text={text:?}",
+                        end.session,
+                        end.samples,
+                        started.elapsed().as_millis()
+                    );
+                    Ok(json!(stt::Final { session: end.session, samples: end.samples, text }))
+                })
+            }
+            m if m == stt::CANCEL => {
+                let stream = self.stream.clone();
+                Box::pin(async move {
+                    let cancel: stt::Cancel = read_named(params)?;
+                    let slot = stream.lock().unwrap();
+                    if let Some(sess) = slot.as_ref() {
+                        if sess.offer.session == cancel.session {
+                            sess.cancelled.store(true, Ordering::Relaxed);
+                            let _ = sess.tx.try_send(StreamMsg::Cancel);
+                            // Слот не освобождаем, пока воркер жив: Open
+                            // увидит worker_done=false и уйдёт в WAV.
+                            // Саму сессию помечаем отменённой через флаг;
+                            // слот перезапишется следующим Open после
+                            // завершения воркера.
+                            eprintln!("[tinyasr] stt.stream.cancel session={}", cancel.session);
+                        }
+                    }
+                    Ok(Value::Null)
+                })
+            }
+            "panel.widget.render" => {
+                let engine = self.engine.clone();
+                let settings = self.settings.lock().unwrap().clone();
+                Box::pin(async move {
+                    let ready = engine.ready();
+                    Ok(json!({
+                        "title": "TinyASR",
+                        "badge": if ready { "готова" } else { "нет модели" },
+                        "accent": if ready { "ok" } else { "warn" },
+                        "blocks": [
+                            { "type": "stat",
+                              "value": if ready { "в памяти" } else { "не загружена" },
+                              "label": "локальная модель STT",
+                              "tone": if ready { "ok" } else { "warn" } },
+                            { "type": "list", "items": [
+                                { "label": "Статус", "value": engine.note() },
+                                { "label": "Язык", "value": settings.lang },
+                                { "label": "Beam / потоки",
+                                  "value": format!("{} / {}", settings.beam, settings.threads) },
+                                { "label": "Режим", "value": "потоковый (0.11.9+) + WAV" }
+                            ]},
+                            { "type": "actions", "items": [
+                                { "label": "Проверить модель", "action": "check", "primary": true }
+                            ]}
+                        ]
+                    }))
+                })
+            }
+            "panel.widget.action" => {
+                let engine = self.engine.clone();
+                let settings = self.settings.lock().unwrap().clone();
+                Box::pin(async move {
+                    let action = params["action"].as_str().unwrap_or("").to_string();
+                    if action != "check" {
+                        return Ok(json!({"message": "Неизвестное действие."}));
+                    }
+                    let msg = tokio::task::spawn_blocking(move || {
+                        if engine.ready() {
+                            "Модель TinyASR загружена в память колонки и готова.".to_string()
+                        } else {
+                            match engine.ensure(settings.threads) {
+                                Ok(_) => "Модель TinyASR скачана в память колонки и готова.".to_string(),
+                                Err(e) => format!("Модель пока недоступна: {e}"),
+                            }
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| "Внутренняя ошибка плагина.".to_string());
+                    Ok(json!({"message": msg}))
+                })
+            }
             "panel.action" => {
                 let engine = self.engine.clone();
                 let settings = self.settings.lock().unwrap().clone();
@@ -441,6 +813,7 @@ async fn main() -> std::io::Result<()> {
         Ok(Box::new(TinyAsrPlugin {
             settings: Arc::new(Mutex::new(settings)),
             engine,
+            stream: Arc::new(Mutex::new(None)),
         }))
     })
     .await
@@ -472,6 +845,19 @@ mod tests {
         wav.extend_from_slice(&(-16384i16).to_le_bytes());
         let pcm = wav_to_f32_16k(&wav).unwrap();
         assert_eq!(pcm, vec![0.5, -0.5]);
+    }
+
+    #[test]
+    fn tzf_magic_and_defaults() {
+        assert!(is_tzf_magic(b"TZF3"));
+        assert!(is_tzf_magic(b"TZF7"));
+        assert!(!is_tzf_magic(b"RIFF"));
+        assert!(!is_tzf_magic(b"TZF9"));
+        let d = Settings::default();
+        assert_eq!((d.lang.as_str(), d.beam, d.threads), ("ru", 2, 4));
+        // Тестовая фраза встроена и читается как WAV 16 кГц.
+        let pcm = wav_to_f32_16k(TEST_PHRASE_WAV).unwrap();
+        assert!(pcm.len() > 16000);
     }
 
     #[test]

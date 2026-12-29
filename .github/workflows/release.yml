@@ -50,6 +50,8 @@ jobs:
           jq --arg a arm64 '.arch = $a' plugin.json > dist/arm64/plugin.json
           jq -e '.kind == "rust" and .api == 2 and .arch == "arm64"' dist/arm64/plugin.json >/dev/null
           (cd dist/arm64 && zip -r ../../jarvis-plugin-arm64.zip .)
+          sha256sum jarvis-plugin-arm64.zip > SHA256SUMS
+          cat SHA256SUMS
       - name: Set repository topics
         continue-on-error: true
         env:
@@ -62,5 +64,5 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "${{ steps.tag.outputs.tag }}" jarvis-plugin-arm64.zip \
+          gh release create "${{ steps.tag.outputs.tag }}" jarvis-plugin-arm64.zip SHA256SUMS \
             --title "${{ steps.tag.outputs.tag }}" --generate-notes
