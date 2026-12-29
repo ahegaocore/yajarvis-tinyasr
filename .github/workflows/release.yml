@@ -31,26 +31,36 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         if: steps.tag.outputs.create == 'true'
         with:
-          targets: aarch64-unknown-linux-musl
+          targets: aarch64-unknown-linux-musl,armv7-unknown-linux-musleabihf
       - uses: mlugg/setup-zig@v2
         if: steps.tag.outputs.create == 'true'
         with:
           version: 0.15.2
       - run: cargo install cargo-zigbuild --locked
         if: steps.tag.outputs.create == 'true'
-      - name: Build arm64 package
+      - name: Build arm64 & armv7 packages
         if: steps.tag.outputs.create == 'true'
         run: |
           BIN="$(jq -r .main plugin.json)"
-          cargo zigbuild --release --bin "$BIN" --target aarch64-unknown-linux-musl
-          rm -rf dist/arm64 jarvis-plugin-arm64.zip
-          mkdir -p dist/arm64
-          cp "target/aarch64-unknown-linux-musl/release/$BIN" "dist/arm64/$BIN"
-          cp LICENSE dist/arm64/LICENSE
-          jq --arg a arm64 '.arch = $a' plugin.json > dist/arm64/plugin.json
-          jq -e '.kind == "rust" and .api == 2 and .arch == "arm64"' dist/arm64/plugin.json >/dev/null
-          (cd dist/arm64 && zip -r ../../jarvis-plugin-arm64.zip .)
-          sha256sum jarvis-plugin-arm64.zip > SHA256SUMS
+          pack() {
+            target="$1"; arch="$2"
+            if [ "$arch" = armv7 ]; then
+              # vendored TinyASR has ARMv7 NEON inline asm; without +neon it does not assemble
+              RUSTFLAGS="-C target-feature=+neon,+vfp3" cargo zigbuild --release --bin "$BIN" --target "$target"
+            else
+              cargo zigbuild --release --bin "$BIN" --target "$target"
+            fi
+            rm -rf "dist/$arch" "jarvis-plugin-$arch.zip"
+            mkdir -p "dist/$arch"
+            cp "target/$target/release/$BIN" "dist/$arch/$BIN"
+            cp LICENSE "dist/$arch/LICENSE"
+            jq --arg a "$arch" '.arch = $a' plugin.json > "dist/$arch/plugin.json"
+            jq -e --arg a "$arch" '.kind == "rust" and .api == 2 and .arch == $a' "dist/$arch/plugin.json" >/dev/null
+            (cd "dist/$arch" && zip -r "../../jarvis-plugin-$arch.zip" .)
+          }
+          pack aarch64-unknown-linux-musl arm64
+          pack armv7-unknown-linux-musleabihf armv7
+          sha256sum jarvis-plugin-arm64.zip jarvis-plugin-armv7.zip > SHA256SUMS
           cat SHA256SUMS
       - name: Set repository topics
         continue-on-error: true
@@ -64,5 +74,5 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "${{ steps.tag.outputs.tag }}" jarvis-plugin-arm64.zip SHA256SUMS \
+          gh release create "${{ steps.tag.outputs.tag }}" jarvis-plugin-arm64.zip jarvis-plugin-armv7.zip SHA256SUMS \
             --title "${{ steps.tag.outputs.tag }}" --generate-notes

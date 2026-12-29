@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
+use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -40,16 +40,20 @@ const VAD_MAX_SIZE: u64 = 8 * 1024 * 1024;
 // вариант 4 — принять только если формат .tzf верный и фраза распозналась.
 const TEST_PHRASE_WAV: &[u8] = include_bytes!("../assets/test-phrase-ru.wav");
 
+#[derive(Clone, Copy, PartialEq)]
+enum StorageMode { Auto, Tmpfs, Persistent }
+
 #[derive(Clone)]
 struct Settings {
     lang: String,
     beam: usize,
     threads: usize,
+    storage: StorageMode,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { lang: "ru".into(), beam: 2, threads: 4 }
+        Settings { lang: "ru".into(), beam: 2, threads: 4, storage: StorageMode::Auto }
     }
 }
 
@@ -59,6 +63,7 @@ impl Settings {
         let lang = get("language");
         let beam = get("beam");
         let threads = get("threads");
+        let storage = get("storage");
         Settings {
             lang: if lang.contains("uk") || lang.contains("Украин") {
                 "uk".into()
@@ -69,6 +74,13 @@ impl Settings {
             },
             beam: if beam.starts_with('1') { 1 } else if beam.starts_with('4') { 4 } else { 2 },
             threads: threads.chars().next().and_then(|c| c.to_digit(10)).unwrap_or(4) as usize,
+            storage: if storage.contains("tmpfs") || storage.contains("памят") {
+                StorageMode::Tmpfs
+            } else if storage.contains("Постоян") || storage.contains("постоян") {
+                StorageMode::Persistent
+            } else {
+                StorageMode::Auto
+            },
         }
     }
 }
@@ -99,7 +111,7 @@ impl Engine {
     }
 
     /// Загрузить модель, если ещё нет. Блокирующий вызов (сеть+диск tmpfs).
-    fn ensure(&self, threads: usize) -> Result<Arc<tinyasr_lib::Models>, String> {
+    fn ensure(&self, settings: &Settings) -> Result<Arc<tinyasr_lib::Models>, String> {
         if let Some(m) = self.models.lock().unwrap().clone() {
             return Ok(m);
         }
@@ -113,7 +125,7 @@ impl Engine {
             }
         }
         self.set_note("скачиваю модель в память…".into());
-        match download_and_load(threads) {
+        match download_and_load(settings) {
             Ok((models, note)) => {
                 self.set_note(note);
                 let arc = Arc::new(models);
@@ -243,62 +255,167 @@ fn test_phrase_ok(models: &tinyasr_lib::Models) -> Result<String, String> {
     }
 }
 
-fn download_and_load(threads: usize) -> Result<(tinyasr_lib::Models, String), String> {
-    let dir = tmp_dir();
+fn free_bytes(path: &Path) -> Option<u64> {
+    let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).ok()?;
+    unsafe {
+        let mut st: libc::statvfs = std::mem::zeroed();
+        if libc::statvfs(c.as_ptr(), &mut st) != 0 {
+            return None;
+        }
+        Some(st.f_bavail as u64 * st.f_frsize as u64)
+    }
+}
+
+/// Постоянный каталог модели: рабочий каталог плагина (данные плагина
+/// переживают обновление) или каталог бинаря. Мини 2 сюда не попадёт:
+/// свободного места там ~16-22 МБ, нужно ~45 МБ с запасом.
+fn persistent_dir() -> Option<PathBuf> {
+    let need = MODEL_SIZE + VAD_SIZE + 5 * 1024 * 1024;
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            candidates.push(parent.to_path_buf());
+        }
+    }
+    for base in candidates {
+        if base.starts_with("/tmp") {
+            continue;
+        }
+        let dir = base.join("tinyasr-model");
+        let existing = dir.join("en-ru-uk.tzf").exists() && dir.join("silero_vad.onnx").exists();
+        let free = free_bytes(&base).unwrap_or(0);
+        eprintln!("[tinyasr] storage candidate {} free={} MB existing={existing}", base.display(), free / 1024 / 1024);
+        if existing || free >= need {
+            if std::fs::create_dir_all(&dir).is_ok() {
+                // проверка записи
+                let probe = dir.join(".write-test");
+                if std::fs::write(&probe, b"ok").is_ok() {
+                    let _ = std::fs::remove_file(&probe);
+                    return Some(dir);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn hash_file(path: &Path) -> Option<Fetched> {
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut total = 0u64;
+    let mut magic = [0u8; 4];
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf).ok()?;
+        if n == 0 { break; }
+        if total == 0 && n >= 4 { magic.copy_from_slice(&buf[..4]); }
+        total += n as u64;
+        hasher.update(&buf[..n]);
+    }
+    Some(Fetched { size: total, sha256: format!("{:x}", hasher.finalize()), magic })
+}
+
+fn download_and_load(settings: &Settings) -> Result<(tinyasr_lib::Models, String), String> {
+    let threads = settings.threads;
+    let persistent = match settings.storage {
+        StorageMode::Tmpfs => None,
+        StorageMode::Auto | StorageMode::Persistent => persistent_dir(),
+    };
+    let (dir, keep) = match &persistent {
+        Some(d) => (d.clone(), true),
+        None => (tmp_dir(), false),
+    };
+    eprintln!("[tinyasr] storage mode={} dir={}", if keep { "persistent" } else { "tmpfs" }, dir.display());
     let model_path = dir.join("en-ru-uk.tzf");
     let vad_path = dir.join("silero_vad.onnx");
     let started = Instant::now();
-    let model = fetch_gz(MODEL_URL, &model_path, MODEL_MAX_SIZE)?;
-    let vad = match fetch_gz(VAD_URL, &vad_path, VAD_MAX_SIZE) {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = std::fs::remove_file(&model_path);
-            return Err(e);
+    // Уже скачанная постоянная модель: проверяем хэш, не качаем заново.
+    let cached = if keep && model_path.exists() && vad_path.exists() {
+        match (hash_file(&model_path), hash_file(&vad_path)) {
+            (Some(m), Some(v)) => Some((m, v)),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let (model, vad) = match cached {
+        Some(pair) => {
+            eprintln!("[tinyasr] model found on disk, hash checked, no download");
+            pair
+        }
+        None => {
+            let model = fetch_gz(MODEL_URL, &model_path, MODEL_MAX_SIZE)?;
+            let vad = match fetch_gz(VAD_URL, &vad_path, VAD_MAX_SIZE) {
+                Ok(v) => v,
+                Err(e) => {
+                    if !keep { let _ = std::fs::remove_file(&model_path); }
+                    return Err(e);
+                }
+            };
+            eprintln!("[tinyasr] model downloaded in {:.1} s", started.elapsed().as_secs_f32());
+            (model, vad)
         }
     };
     let model_known = model.size == MODEL_SIZE && model.sha256 == MODEL_SHA256;
     let vad_known = vad.size == VAD_SIZE && vad.sha256 == VAD_SHA256;
     if !model_known && !is_tzf_magic(&model.magic) {
-        let _ = std::fs::remove_file(&model_path);
-        let _ = std::fs::remove_file(&vad_path);
+        if !keep {
+            let _ = std::fs::remove_file(&model_path);
+            let _ = std::fs::remove_file(&vad_path);
+        }
         return Err(format!(
             "модель автора изменилась и это не .tzf ({} байт, sha256 {}, magic {:?})",
             model.size, model.sha256, String::from_utf8_lossy(&model.magic)
         ));
     }
-    eprintln!(
-        "[tinyasr] model downloaded to tmpfs in {:.1} s (known_hash={}), loading",
-        started.elapsed().as_secs_f32(),
-        model_known && vad_known
-    );
     let loaded = tinyasr_lib::Models::load_file(&model_path, &vad_path)
         .map_err(|e| format!("загрузка модели: {e}"));
-    // Файлы из tmpfs удаляем в любом случае: в RAM остаётся только
-    // загруженная модель процесса, без двойного счёта tmpfs+процесс.
-    let _ = std::fs::remove_file(&model_path);
-    let _ = std::fs::remove_file(&vad_path);
-    let mut models = loaded?;
+    if !keep {
+        // tmpfs: файлы удаляем, в RAM только загруженная модель процесса.
+        let _ = std::fs::remove_file(&model_path);
+        let _ = std::fs::remove_file(&vad_path);
+    }
+    let mut models = match loaded {
+        Ok(m) => m,
+        Err(e) => {
+            if keep {
+                // Битый кеш на диске: удалить, следующий старт скачает заново.
+                let _ = std::fs::remove_file(&model_path);
+                let _ = std::fs::remove_file(&vad_path);
+            }
+            return Err(e);
+        }
+    };
     models.set_threads(threads.clamp(1, 4));
+    let where_note = if keep { "на диске колонки" } else { "в памяти" };
     let note = if model_known && vad_known {
-        "модель загружена в память, хэш известный".to_string()
+        format!("модель загружена {where_note}, хэш известный")
     } else {
-        // Вариант 4: автор обновил модель — принимаем после проверки
-        // формата .tzf (выше), успешной загрузки и тестовой фразы.
         match test_phrase_ok(&models) {
             Ok(text) => {
                 eprintln!(
                     "[tinyasr] WARNING: model hash is unknown ({} bytes, sha256 {}), accepted after .tzf format check and test phrase: {text:?}",
                     model.size, model.sha256
                 );
-                "модель загружена: автор обновил её, проверка тестовой фразой пройдена".to_string()
+                format!("модель загружена {where_note}: автор обновил её, проверка тестовой фразой пройдена")
             }
-            Err(e) => return Err(format!("неизвестная модель отклонена: {e}")),
+            Err(e) => {
+                if keep {
+                    let _ = std::fs::remove_file(&model_path);
+                    let _ = std::fs::remove_file(&vad_path);
+                }
+                return Err(format!("неизвестная модель отклонена: {e}"));
+            }
         }
     };
     eprintln!(
-        "[tinyasr] model loaded, langs={:?}, threads={}, tmpfs files removed",
+        "[tinyasr] model loaded, langs={:?}, threads={}, storage={}",
         models.langs(),
-        threads.clamp(1, 4)
+        threads.clamp(1, 4),
+        if keep { "persistent" } else { "tmpfs" }
     );
     Ok((models, note))
 }
@@ -432,7 +549,7 @@ enum StreamMsg {
 struct StreamSession {
     offer: stt::Open,
     received: u32,
-    tx: SyncSender<StreamMsg>,
+    tx: Sender<StreamMsg>,
     cancelled: Arc<AtomicBool>,
     worker_done: Arc<AtomicBool>,
 }
@@ -455,10 +572,14 @@ fn spawn_stream_worker(
 ) {
     std::thread::spawn(move || {
         let _done = scopeguard_done(worker_done);
-        let mut tr = match tinyasr_lib::Transcription::new(&models, &settings.lang, settings.beam) {
-            Ok(tr) => tr,
+        // Live Session, not Transcription: Transcription::next() returns
+        // None until a sentence boundary/EOF, so 0.2.0 decoded everything
+        // at End (final_ms = batch). Session decodes during speech
+        // (streaming pass + re-decodes at pauses).
+        let opt = tinyasr_lib::Options { beam: settings.beam, low_cpu: true, ..Default::default() };
+        let mut sess = match tinyasr_lib::Session::new(&models, &settings.lang, opt) {
+            Ok(s) => s,
             Err(e) => {
-                // Отвечаем ошибкой на End, если он придёт.
                 for msg in rx {
                     if let StreamMsg::End(reply) = msg {
                         let _ = reply.send(Err(e.clone()));
@@ -469,8 +590,11 @@ fn spawn_stream_worker(
             }
         };
         let mut text = String::new();
+        let mut partial = String::new();
         let mut samples: usize = 0;
         let mut sumsq: f64 = 0.0;
+        let started = Instant::now();
+        let mut decode_ms: u128 = 0;
         while let Ok(msg) = rx.recv() {
             match msg {
                 StreamMsg::Chunk(pcm) => {
@@ -479,14 +603,19 @@ fn spawn_stream_worker(
                     }
                     samples += pcm.len();
                     sumsq += pcm.iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>();
-                    tr.push(&pcm);
-                    // Декодируем готовые предложения уже во время речи.
-                    while let Some(words) = tr.next() {
-                        append_words(&mut text, words);
-                        if cancelled.load(Ordering::Relaxed) {
-                            return;
+                    let t = Instant::now();
+                    for e in sess.push(&pcm) {
+                        match e {
+                            tinyasr_lib::Event::Commit(words) => append_words(&mut text, words),
+                            tinyasr_lib::Event::Partial { open, tail } => {
+                                partial.clear();
+                                append_words(&mut partial, open);
+                                append_words(&mut partial, tail);
+                            }
+                            _ => {}
                         }
                     }
+                    decode_ms += t.elapsed().as_millis();
                 }
                 StreamMsg::End(reply) => {
                     let secs = samples as f32 / 16000.0;
@@ -495,10 +624,20 @@ fn spawn_stream_worker(
                         let _ = reply.send(Ok(String::new()));
                         return;
                     }
-                    tr.finish();
-                    while let Some(words) = tr.next() {
-                        append_words(&mut text, words);
+                    let t = Instant::now();
+                    for e in sess.finish() {
+                        if let tinyasr_lib::Event::Commit(words) = e {
+                            append_words(&mut text, words);
+                        }
                     }
+                    let finish_ms = t.elapsed().as_millis();
+                    if text.trim().is_empty() && !partial.trim().is_empty() {
+                        text = partial.clone();
+                    }
+                    eprintln!(
+                        "[tinyasr] stream worker samples={samples} during_decode_ms={decode_ms} finish_ms={finish_ms} wall_ms={}",
+                        started.elapsed().as_millis()
+                    );
                     let _ = reply.send(Ok(text.trim().to_string()));
                     return;
                 }
@@ -555,7 +694,7 @@ impl Plugin for TinyAsrPlugin {
                             eprintln!("[tinyasr] silence/short secs={secs:.2} rms={rms:.5}, skip");
                             return Ok(String::new());
                         }
-                        let models = engine.ensure(settings.threads)?;
+                        let models = engine.ensure(&settings)?;
                         let text = recognize(&models, &pcm, &settings.lang, settings.beam)?;
                         eprintln!(
                             "[tinyasr] stt secs={secs:.2} beam={} text={text:?}",
@@ -605,7 +744,7 @@ impl Plugin for TinyAsrPlugin {
                             return Ok(json!(stt::OpenReply::Unsupported));
                         }
                     }
-                    let (tx, rx) = std::sync::mpsc::sync_channel::<StreamMsg>(64);
+                    let (tx, rx) = std::sync::mpsc::channel::<StreamMsg>();
                     let cancelled = Arc::new(AtomicBool::new(false));
                     let worker_done = Arc::new(AtomicBool::new(false));
                     spawn_stream_worker(
@@ -641,13 +780,9 @@ impl Plugin for TinyAsrPlugin {
                     let samples = frame.decode(&sess.offer, sess.received)?;
                     let pcm: Vec<f32> =
                         samples.iter().map(|x| *x as f32 / 32768.0).collect();
-                    match sess.tx.try_send(StreamMsg::Chunk(pcm)) {
-                        Ok(()) => {}
-                        Err(TrySendError::Full(_)) => return Err("busy".into()),
-                        Err(TrySendError::Disconnected(_)) => {
-                            return Err("unknown_session".into())
-                        }
-                    }
+                    sess.tx
+                        .send(StreamMsg::Chunk(pcm))
+                        .map_err(|_| "unknown_session".to_string())?;
                     sess.received += samples.len() as u32;
                     Ok(json!(stt::Ack { session: frame.session, received: sess.received }))
                 })
@@ -656,8 +791,11 @@ impl Plugin for TinyAsrPlugin {
                 let stream = self.stream.clone();
                 Box::pin(async move {
                     let end: stt::End = read_named(params)?;
-                    let sess = {
-                        let mut slot = stream.lock().unwrap();
+                    // Slot stays until the worker is done: if End times out,
+                    // the next Open sees worker_done=false and falls back to
+                    // WAV instead of spawning a second decoder in parallel.
+                    let (tx, cancelled) = {
+                        let slot = stream.lock().unwrap();
                         match slot.as_ref() {
                             Some(s)
                                 if s.offer.session == end.session
@@ -666,23 +804,36 @@ impl Plugin for TinyAsrPlugin {
                                 if s.received != end.samples {
                                     return Err("invalid_end".into());
                                 }
-                                slot.take().unwrap()
+                                (s.tx.clone(), s.cancelled.clone())
                             }
                             _ => return Err("unknown_session".into()),
                         }
                     };
                     let (reply_tx, reply_rx) = std::sync::mpsc::channel();
                     let started = Instant::now();
-                    sess.tx
-                        .send(StreamMsg::End(reply_tx))
+                    eprintln!("[tinyasr] stt.stream.end begin session={} samples={}", end.session, end.samples);
+                    tx.send(StreamMsg::End(reply_tx))
                         .map_err(|_| "unknown_session".to_string())?;
                     // RPC-лимит End — 4 с, бюджет ядра от VAD — 5 с.
-                    let text = tokio::task::spawn_blocking(move || {
+                    let result = tokio::task::spawn_blocking(move || {
                         reply_rx.recv_timeout(Duration::from_millis(3800))
                     })
                     .await
-                    .map_err(|e| format!("stream task failed: {e}"))?
-                    .map_err(|_| "stream_final_timeout".to_string())??;
+                    .map_err(|e| format!("stream task failed: {e}"))?;
+                    let text = match result {
+                        Ok(r) => r?,
+                        Err(_) => {
+                            cancelled.store(true, Ordering::Relaxed);
+                            eprintln!(
+                                "[tinyasr] stt.stream.end TIMEOUT session={} samples={} after {} ms",
+                                end.session,
+                                end.samples,
+                                started.elapsed().as_millis()
+                            );
+                            return Err("stream_final_timeout".into());
+                        }
+                    };
+                    cancelled.store(true, Ordering::Relaxed);
                     eprintln!(
                         "[tinyasr] stt.stream.end session={} samples={} final_ms={} text={text:?}",
                         end.session,
@@ -700,7 +851,7 @@ impl Plugin for TinyAsrPlugin {
                     if let Some(sess) = slot.as_ref() {
                         if sess.offer.session == cancel.session {
                             sess.cancelled.store(true, Ordering::Relaxed);
-                            let _ = sess.tx.try_send(StreamMsg::Cancel);
+                            let _ = sess.tx.send(StreamMsg::Cancel);
                             // Слот не освобождаем, пока воркер жив: Open
                             // увидит worker_done=false и уйдёт в WAV.
                             // Саму сессию помечаем отменённой через флаг;
@@ -752,7 +903,7 @@ impl Plugin for TinyAsrPlugin {
                         if engine.ready() {
                             "Модель TinyASR загружена в память колонки и готова.".to_string()
                         } else {
-                            match engine.ensure(settings.threads) {
+                            match engine.ensure(&settings) {
                                 Ok(_) => "Модель TinyASR скачана в память колонки и готова.".to_string(),
                                 Err(e) => format!("Модель пока недоступна: {e}"),
                             }
@@ -773,7 +924,7 @@ impl Plugin for TinyAsrPlugin {
                             if engine.ready() {
                                 "Модель TinyASR загружена в память колонки и готова. Выберите TinyASR на шаге «1. Распознавание (STT)» в профиле ассистента → «Свой пайплайн».".to_string()
                             } else {
-                                match engine.ensure(settings.threads) {
+                                match engine.ensure(&settings) {
                                     Ok(_) => "Модель TinyASR скачана в память колонки и готова.".to_string(),
                                     Err(e) => format!("Модель пока недоступна: {e}. Повтор скачивания — не чаще раза в 10 минут."),
                                 }
@@ -806,9 +957,9 @@ async fn main() -> std::io::Result<()> {
         let engine = Arc::new(Engine::new());
         // Скачивание и загрузка модели — в фоне: init ядра ждёт 5 с.
         let bg = engine.clone();
-        let threads = settings.threads;
+        let bg_settings = settings.clone();
         std::thread::spawn(move || {
-            let _ = bg.ensure(threads);
+            let _ = bg.ensure(&bg_settings);
         });
         Ok(Box::new(TinyAsrPlugin {
             settings: Arc::new(Mutex::new(settings)),

@@ -432,10 +432,11 @@ version = "0.1.0"
 
 [[package]]
 name = "tinyasr-plugin"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "flate2",
  "jarvis-plugin-sdk",
+ "libc",
  "rustls",
  "serde",
  "serde_json",

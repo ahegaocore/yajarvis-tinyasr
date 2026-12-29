@@ -203,9 +203,24 @@ impl<'m> Session<'m> {
         }
         self.finished = true;
         if !self.skip_stream {
-            self.stream.finish();
+            let tail = self.stream.finish();
+            self.stoks.extend(tail);
         }
-        self.redecode(true);
+        // YaJarvis patch: if a re-decode already heard (almost) all the audio,
+        // do not decode the whole open sentence again at finish — that made
+        // the final latency equal to batch. Merge the streaming tail instead.
+        if self.open.is_empty() || self.pos - self.full_at >= SR {
+            self.redecode(true);
+        } else {
+            let o0 = self.open0 as f64 / SR as f64;
+            let after = self.open.last().map_or(o0, |w| w.te + 0.04);
+            let extra: Vec<W> = self
+                .stream_words()
+                .into_iter()
+                .filter(|w| w.t >= after && w.t >= o0)
+                .collect();
+            self.open.extend(extra);
+        }
         self.close_last();
         self.commit(true);
         self.stoks.clear();
@@ -500,6 +515,11 @@ impl<'m> Session<'m> {
     /// a full stop (kept, or added); they were cut off mid-thought, "..." (the model writes a full stop on cut-off
     /// speech too: the audio it decodes ends in silence). ? ! and "..." stay. Without the head the text stays.
     fn close_last(&mut self) {
+        // YaJarvis patch: EOU head re-encodes the whole turn; skip it when a
+        // re-decode just heard the audio (punctuation only, final latency).
+        if self.pos - self.full_at < SR {
+            return;
+        }
         let lang = &self.m.asr.langs[self.lang];
         if self.open.last().is_none_or(|w| !open_end(&w.w, lang)) {
             return;
@@ -612,7 +632,7 @@ impl<'m> Session<'m> {
         let onset = voiced && self.vf.iter().rev().take(ONSET).any(|v| !v);
         if self.full_dirty
             && !onset
-            && (self.pos - self.full_at) as f64 >= self.gap
+            && ((self.pos - self.full_at) as f64 >= self.gap || self.quiet >= PAUSE)
             && (self.quiet >= PAUSE || self.pos - self.full_at >= refresh)
         {
             self.redecode(false);
